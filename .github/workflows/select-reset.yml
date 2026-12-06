@@ -1,0 +1,93 @@
+# Turnstile Select experiment: record which functions Twenty's DB reset and ClickHouse
+# migrations run (they seed the database every integration test uses).
+name: Select reset coverage
+on:
+  push:
+    branches: ['select-reset/**']
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    services:
+      postgres:
+        image: postgres:18
+        env: { POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres }
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      redis:
+        image: redis
+        ports: ['6379:6379']
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8.8
+        env:
+          CLICKHOUSE_PASSWORD: clickhousePassword
+          CLICKHOUSE_URL: "http://default:clickhousePassword@localhost:8123/twenty"
+        ports: ['8123:8123', '9000:9000']
+        options: >-
+          --health-cmd "clickhouse-client --host=localhost --port=9000 --user=default --password=clickhousePassword --query='SELECT 1'"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      NODE_ENV: test
+      ANALYTICS_ENABLED: true
+      CLICKHOUSE_URL: "http://default:clickhousePassword@localhost:8123/twenty"
+      CLICKHOUSE_PASSWORD: clickhousePassword
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with: { fetch-depth: 1 }
+      - uses: ./.github/actions/yarn-install
+      - name: Update .env.test
+        run: |
+          echo "" >> .env.test
+          echo "IS_BILLING_ENABLED=true" >> .env.test
+          echo "BILLING_STRIPE_API_KEY=test-api-key" >> .env.test
+          echo "BILLING_STRIPE_WEBHOOK_SECRET=test-webhook-secret" >> .env.test
+          echo "BILLING_PLAN_REQUIRED_LINK=http://localhost:3001/stripe-redirection" >> .env.test
+          echo 'BILLING_PLANS={"PRO":{"isDefault":true,"upgradePlanKeys":["ENTERPRISE"]},"ENTERPRISE":{"downgradePlanKeys":["PRO"]}}' >> .env.test
+      - run: npx nx build twenty-server
+      - run: PGPASSWORD=postgres psql -h localhost -p 5432 -U postgres -d postgres -c 'CREATE DATABASE "test";'
+      - name: ClickHouse migrations with coverage
+        env: { NODE_V8_COVERAGE: "${{ runner.temp }}/cov/clickhouse" }
+        run: npx nx clickhouse:migrate twenty-server --skip-nx-cache
+      - name: DB reset with coverage
+        env:
+          NODE_OPTIONS: --max-old-space-size=12288
+          NODE_V8_COVERAGE: ${{ runner.temp }}/cov/reset
+        run: npx nx database:reset twenty-server --excludeTaskDependencies --skip-nx-cache
+      - name: Reduce to functions that ran, per file
+        run: |
+          node -e '
+          const fs=require("fs"),path=require("path"),url=require("url");
+          const root=process.env.GITHUB_WORKSPACE, base=process.env.RUNNER_TEMP+"/cov";
+          const out={};
+          for (const step of fs.readdirSync(base)) {
+            const files={};
+            for (const f of fs.readdirSync(path.join(base,step))) {
+              if(!f.endsWith(".json")) continue;
+              let j; try{ j=JSON.parse(fs.readFileSync(path.join(base,step,f),"utf8")); }catch{continue;}
+              for (const s of j.result||[]) {
+                let p=s.url||""; if(p.startsWith("file://")) p=url.fileURLToPath(p);
+                if(!p.startsWith(root+"/")||p.includes("/node_modules/")) continue;
+                const rel=path.relative(root,p); const e=(files[rel] ||= {loaded:false, fns:new Set()});
+                const len=Math.max(...s.functions.map(fn=>fn.ranges[0].endOffset));
+                for (const fn of s.functions) {
+                  if (!fn.ranges.some(r=>r.count>0)) continue;
+                  if (fn.ranges[0].startOffset===0 && fn.ranges[0].endOffset>=len) { e.loaded=true; continue; }
+                  e.fns.add(fn.functionName||"<anon>");
+                }
+              }
+            }
+            out[step]=Object.fromEntries(Object.entries(files).map(([k,v])=>[k,{loaded:v.loaded,fns:[...v.fns].sort()}]));
+            console.log(step, Object.keys(out[step]).length, "files");
+          }
+          fs.writeFileSync("reset-functions.json", JSON.stringify(out));
+          '
+          gzip -9 reset-functions.json; ls -la reset-functions.json.gz
+      - name: Commit result
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir pub && mv reset-functions.json.gz pub/ && cd pub && git init -q -b main
+          git config user.name select-experiment && git config user.email noreply@anthropic.com
+          git add . && git commit -q -m "reset functions for ${{ github.sha }}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" HEAD:refs/heads/select-results/reset-${GITHUB_REF_NAME#select-reset/}
