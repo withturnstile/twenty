@@ -1,0 +1,30 @@
+# Turnstile Select experiment: pack the artifacts of an earlier coverage run into a results branch.
+name: Select collect
+on:
+  push:
+    branches: ['select-collect/**']
+env:
+  SOURCE_RUN: ${{ github.event.head_commit.message }}
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: select-*
+          path: results
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Commit packed results to select-results/<run id>
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd results && tar cf - . | zstd -19 -T0 -q -o ../results.tar.zst && cd ..
+          ls -la results.tar.zst
+          mkdir pub && split -b 45m -d results.tar.zst pub/results.tar.zst.part
+          cd pub && git init -q -b main && git config user.name select-experiment && git config user.email noreply@anthropic.com
+          git add . && git commit -q -m "Select experiment results for run ${SOURCE_RUN}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}" HEAD:refs/heads/select-results/${SOURCE_RUN}
