@@ -64,11 +64,14 @@ jobs:
       - name: Server / Create Test DB
         run: PGPASSWORD=postgres psql -h localhost -p 5432 -U postgres -d postgres -c 'CREATE DATABASE "test";'
       - name: Run ClickHouse migrations
+        env:
+          NODE_V8_COVERAGE: ${{ runner.temp }}/setup-coverage/clickhouse
         run: npx nx clickhouse:migrate twenty-server
       - name: Server / Reset Test DB in background
         env:
           RESET_LOG_FILE: ${{ github.workspace }}/.cache/integration-db-reset.log
           NODE_OPTIONS: --max-old-space-size=12288
+          NODE_V8_COVERAGE: ${{ runner.temp }}/setup-coverage/reset
         run: |
           mkdir -p "$(dirname "$INTEGRATION_TEST_DB_RESET_STATUS_FILE")"
           {
@@ -103,6 +106,30 @@ jobs:
           fi
           echo "jest exit $?"
           exit 0
+      - name: Summarize code run by setup steps (DB reset, ClickHouse migrations)
+        if: always() && env.MODE == 'coverage'
+        run: |
+          node -e '
+          const fs=require("fs"),path=require("path"),url=require("url");
+          const root=process.env.GITHUB_WORKSPACE, base=process.env.RUNNER_TEMP+"/setup-coverage";
+          const out={};
+          for (const step of fs.existsSync(base)?fs.readdirSync(base):[]) {
+            const files=new Set();
+            for (const f of fs.readdirSync(path.join(base,step))) {
+              if(!f.endsWith(".json")) continue;
+              let j; try{ j=JSON.parse(fs.readFileSync(path.join(base,step,f),"utf8")); }catch{continue;}
+              for (const s of j.result||[]) {
+                let p=s.url||""; if(p.startsWith("file://")) p=url.fileURLToPath(p);
+                if(!p.startsWith(root+"/")||p.includes("/node_modules/")) continue;
+                if(s.functions.some(fn=>fn.ranges.some(r=>r.count>0))) files.add(path.relative(root,p));
+              }
+            }
+            out[step]=[...files].sort();
+          }
+          fs.mkdirSync(process.env.RUNNER_TEMP+"/out",{recursive:true});
+          fs.writeFileSync(process.env.RUNNER_TEMP+"/out/setup-files.json",JSON.stringify(out));
+          for (const k in out) console.log(k, out[k].length, "repo files ran");
+          '
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
